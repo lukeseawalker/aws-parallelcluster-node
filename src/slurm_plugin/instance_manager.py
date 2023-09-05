@@ -146,6 +146,7 @@ class InstanceManager(ABC):
         self._boto3_resource_factory = lambda resource_name: boto3.session.Session().resource(
             resource_name, region_name=region, config=boto3_config
         )
+        self.nodes_backed_by_launched_instances = {}
 
     def _clear_failed_nodes(self):
         """Clear and reset failed nodes list."""
@@ -347,11 +348,15 @@ class InstanceManager(ABC):
         Valid NodeName format: {queue_name}-{st/dy}-{compute_resource_name}-{number}
         Sample NodeName: queue1-st-computeres1-2
         """
+        logger.debug("Nodes already backed by running instances = %s", self.nodes_backed_by_launched_instances)
         nodes_to_launch = collections.defaultdict(lambda: collections.defaultdict(list))
         for node in node_list:
             try:
                 queue_name, node_type, compute_resource_name = parse_nodename(node)
-                nodes_to_launch[queue_name][compute_resource_name].append(node)
+                if node not in self.nodes_backed_by_launched_instances.get(queue_name, {}).get(compute_resource_name, []):
+                    nodes_to_launch[queue_name][compute_resource_name].append(node)
+                else:
+                    logger.info("Discarding NodeName already backed by running instance: %s", node)
             except (InvalidNodenameError, KeyError):
                 logger.warning("Discarding NodeName with invalid format: %s", node)
                 self._update_failed_nodes({node}, "InvalidNodenameError")
@@ -476,6 +481,13 @@ class InstanceManager(ABC):
                     nodeset = nodeset.difference(nodes)
         if nodeset:
             self.failed_nodes[error_code] = self.failed_nodes.get(error_code, set()).union(nodeset)
+
+    def _reset_failed_nodes(self, nodeset):
+        """Remove nodeset from failed nodes dict."""
+        if nodeset:
+            for error_code, nodes in self.failed_nodes.items():
+                self.failed_nodes[error_code] = self.failed_nodes.get(error_code, set()).difference(nodeset)
+                # check if it is possible to avoid create empty set, if there is no error code
 
     def get_compute_node_instances(
         self, compute_nodes: Iterable[SlurmNode], max_retrieval_count: int
@@ -606,6 +618,18 @@ class JobLevelScalingInstanceManager(InstanceManager):
         """Clear and reset unused launched instances list."""
         self.unused_launched_instances = {}
 
+    def _update_dict(self, target_dict: Dict[str, any], update: Dict[str, any]) -> Dict[str, any]:
+        logger.debug("Updating target dict (%s) with update (%s)", target_dict, update)
+        for update_key, update_value in update.items():
+            if isinstance(update_value, collections.abc.Mapping):
+                target_dict[update_key] = self._update_dict(target_dict.get(update_key, {}), update_value)
+            elif isinstance(update_value, list):
+                target_dict[update_key] = target_dict.get(update_key, []) + update_value
+            else:
+                target_dict[update_key] = update_value
+        logger.debug("Updated target dict (%s)", target_dict)
+        return target_dict
+
     def add_instances(
         self,
         node_list: List[str],
@@ -707,9 +731,10 @@ class JobLevelScalingInstanceManager(InstanceManager):
                     update_node_address=update_node_address,
                 )
             else:
-                # Batch all single node no oversubscribe jobs in a single best-effort EC2 launch request
+                # TODO this is the place where there is a link between nodelist and joblevel scaling
+                # Batch all single node no/on oversubscribe jobs in a single best-effort EC2 launch request
                 # This to reduce scaling time and save launch API calls
-                single_nodes_no_oversubscribe = [job.nodes_resume[0] for job in job_list]
+                single_nodes_no_oversubscribe = list(dict.fromkeys([job.nodes_resume[0] for job in job_list]))  ## here remove duplicated entries
                 self._scaling_for_nodes(
                     node_list=single_nodes_no_oversubscribe,
                     launch_batch_size=launch_batch_size,
@@ -753,6 +778,15 @@ class JobLevelScalingInstanceManager(InstanceManager):
             update_node_address=update_node_address,
         )
 
+        # merge this call with the one for exclusive
+        self._scaling_for_jobs_single_node(
+            job_list=slurm_resume_data.jobs_single_node_oversubscribe,
+            launch_batch_size=launch_batch_size,
+            assign_node_batch_size=assign_node_batch_size,
+            terminate_batch_size=terminate_batch_size,
+            update_node_address=update_node_address,
+        )
+
         self._scaling_for_jobs_multi_node(
             job_list=slurm_resume_data.jobs_multi_node_no_oversubscribe,
             node_list=slurm_resume_data.multi_node_no_oversubscribe,
@@ -762,23 +796,50 @@ class JobLevelScalingInstanceManager(InstanceManager):
             update_node_address=update_node_address,
         )
 
-        # node scaling for oversubscribe nodes
-        self._scaling_for_nodes(
-            node_list=slurm_resume_data.nodes_oversubscribe,
+        self._scaling_for_jobs_multi_node_2(
+            job_list=slurm_resume_data.jobs_multi_node_oversubscribe,
+            node_list=slurm_resume_data.multi_node_oversubscribe,
             launch_batch_size=launch_batch_size,
+            assign_node_batch_size=assign_node_batch_size,
+            terminate_batch_size=terminate_batch_size,
             update_node_address=update_node_address,
-            all_or_nothing_batch=all_or_nothing_batch,
         )
+
+        # # node scaling for oversubscribe nodes
+        # self._scaling_for_nodes(
+        #     node_list=slurm_resume_data.nodes_oversubscribe,
+        #     launch_batch_size=launch_batch_size,
+        #     update_node_address=update_node_address,
+        #     all_or_nothing_batch=all_or_nothing_batch,
+        # )
 
     def _scaling_for_jobs_multi_node(
         self, job_list, node_list, launch_batch_size, assign_node_batch_size, terminate_batch_size, update_node_address
     ):
         # Optimize job level scaling with preliminary scale-all nodes attempt
-        self.unused_launched_instances |= self._launch_instances(
+        self._update_dict(self.unused_launched_instances, self._launch_instances(
             nodes_to_launch=self._parse_requested_nodes(node_list),
             launch_batch_size=launch_batch_size,
             all_or_nothing_batch=True,
+        ))
+
+        self._scaling_for_jobs(
+            job_list=job_list,
+            launch_batch_size=launch_batch_size,
+            assign_node_batch_size=assign_node_batch_size,
+            terminate_batch_size=terminate_batch_size,
+            update_node_address=update_node_address,
         )
+
+    def _scaling_for_jobs_multi_node_2(
+            self, job_list, node_list, launch_batch_size, assign_node_batch_size, terminate_batch_size, update_node_address
+    ):
+        # # Optimize job level scaling with preliminary scale-all nodes attempt
+        # self._update_dict(self.unused_launched_instances, self._launch_instances(
+        #     nodes_to_launch=self._parse_requested_nodes(node_list),
+        #     launch_batch_size=launch_batch_size,
+        #     all_or_nothing_batch=True,
+        # ))
 
         self._scaling_for_jobs(
             job_list=job_list,
@@ -838,10 +899,14 @@ class JobLevelScalingInstanceManager(InstanceManager):
         """
         jobs_single_node_no_oversubscribe = []
         jobs_multi_node_no_oversubscribe = []
-        jobs_oversubscribe = []
+        # jobs_oversubscribe = []
+        jobs_single_node_oversubscribe = []
+        jobs_multi_node_oversubscribe = []
         single_node_no_oversubscribe = []
         multi_node_no_oversubscribe = []
-        nodes_oversubscribe = []
+        # nodes_oversubscribe = []
+        single_node_oversubscribe = []
+        multi_node_oversubscribe = []
 
         slurm_resume_jobs = self._parse_slurm_resume(slurm_resume)
 
@@ -854,12 +919,19 @@ class JobLevelScalingInstanceManager(InstanceManager):
                     jobs_multi_node_no_oversubscribe.append(job)
                     multi_node_no_oversubscribe.extend(job.nodes_resume)
             else:
-                jobs_oversubscribe.append(job)
-                nodes_oversubscribe.extend(job.nodes_resume)
+                #jobs_oversubscribe.append(job)
+                #nodes_oversubscribe.extend(job.nodes_resume)
+                if len(job.nodes_resume) == 1:
+                    jobs_single_node_oversubscribe.append(job)
+                    single_node_oversubscribe.extend(job.nodes_resume)
+                else:
+                    jobs_multi_node_oversubscribe.append(job)
+                    multi_node_oversubscribe.extend(job.nodes_resume)
+
 
         nodes_difference = list(
-            set(node_list)
-            - (set(nodes_oversubscribe) | set(single_node_no_oversubscribe) | set(multi_node_no_oversubscribe))
+            # set(node_list) - (set(nodes_oversubscribe) | set(single_node_no_oversubscribe) | set(multi_node_no_oversubscribe))
+            set(node_list) - (set(single_node_oversubscribe) | set(multi_node_oversubscribe) | set(single_node_no_oversubscribe) | set(multi_node_no_oversubscribe))
         )
         if nodes_difference:
             logger.warning(
@@ -868,8 +940,12 @@ class JobLevelScalingInstanceManager(InstanceManager):
             )
             self._update_failed_nodes(set(nodes_difference), "InvalidNodenameError")
         return SlurmResumeData(
-            nodes_oversubscribe=list(dict.fromkeys(nodes_oversubscribe)),
-            jobs_oversubscribe=jobs_oversubscribe,
+            #nodes_oversubscribe=list(dict.fromkeys(nodes_oversubscribe)),
+            single_node_oversubscribe=single_node_oversubscribe,
+            multi_node_oversubscribe=multi_node_oversubscribe,
+            #jobs_oversubscribe=jobs_oversubscribe,
+            jobs_single_node_oversubscribe=jobs_single_node_oversubscribe,
+            jobs_multi_node_oversubscribe=jobs_multi_node_oversubscribe,
             single_node_no_oversubscribe=single_node_no_oversubscribe,
             multi_node_no_oversubscribe=multi_node_no_oversubscribe,
             jobs_single_node_no_oversubscribe=jobs_single_node_no_oversubscribe,
@@ -956,6 +1032,12 @@ class JobLevelScalingInstanceManager(InstanceManager):
                         instances_launched=instances_launched,
                         assign_node_batch_size=assign_node_batch_size,
                     )
+                    # remember nodes already launched
+                    logger.info("XXX %s",  self.nodes_backed_by_launched_instances)
+                    self._update_dict(self.nodes_backed_by_launched_instances, nodes_to_launch)
+                    logger.info("YYY %s",  self.nodes_backed_by_launched_instances)
+                    # reset update failed nodes
+                    self._reset_failed_nodes(set(parsed_requested_node))
                 except (HostnameDnsStoreError, HostnameTableStoreError):
                     # Failed to assign EC2 instances to nodes
                     # EC2 Instances already assigned, are going to be terminated by
@@ -963,6 +1045,7 @@ class JobLevelScalingInstanceManager(InstanceManager):
                     # EC2 instances not yet assigned, are going to fail during bootstrap,
                     # because no entry in the DynamoDB table would be found
                     self._update_failed_nodes(set(parsed_requested_node))
+                    ## TODO PAY ATTENTION HERE: do I want to set shared nodes into DOWN?
             elif 0 < number_of_launched_instances < len(parsed_requested_node):
                 # Try to reuse partial capacity of already launched EC2 instances
                 logger.info(
@@ -976,11 +1059,13 @@ class JobLevelScalingInstanceManager(InstanceManager):
                         ]
                     ),
                 )
-                self.unused_launched_instances |= instances_launched
+                self._update_dict(self.unused_launched_instances, instances_launched)
                 self._update_failed_nodes(set(parsed_requested_node), "LimitedInstanceCapacity", override=False)
+                ## TODO PAY ATTENTION HERE: do I want to set shared nodes into DOWN?
             else:
                 # No instances launched at all, e.g. CreateFleet API returns no EC2 instances
                 self._update_failed_nodes(set(parsed_requested_node), "InsufficientInstanceCapacity", override=False)
+                ## TODO PAY ATTENTION HERE: do I want to set shared nodes into DOWN?
         else:
             # Not implemented, never goes here
             logger.error("Best effort job level scaling not implemented")

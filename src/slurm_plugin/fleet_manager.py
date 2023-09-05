@@ -383,7 +383,7 @@ class Ec2CreateFleetManager(FleetManager):
         instances = []
         partial_instance_ids = instance_ids
 
-        retry = 4
+        retry = 5
         # Wait for instances to be available in EC2
         time.sleep(0.1)
         while retry > 0 and partial_instance_ids:

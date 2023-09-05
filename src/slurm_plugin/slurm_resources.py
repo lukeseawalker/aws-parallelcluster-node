@@ -155,13 +155,17 @@ class SlurmResumeData:
     # List of exclusive job allocated to more than 1 node each
     jobs_multi_node_no_oversubscribe: List[SlurmResumeJob]
     # List of non-exclusive job
-    jobs_oversubscribe: List[SlurmResumeJob]
+    # jobs_oversubscribe: List[SlurmResumeJob]
+    jobs_single_node_oversubscribe : List[SlurmResumeJob]
+    jobs_multi_node_oversubscribe: List[SlurmResumeJob]
     # List of node allocated to single node exclusive job
     single_node_no_oversubscribe: List[str]
     # List of node allocated to multiple node exclusive job
     multi_node_no_oversubscribe: List[str]
     # List of node allocated to non-exclusive job
-    nodes_oversubscribe: List[str]
+    # nodes_oversubscribe: List[str]
+    single_node_oversubscribe: List[str]
+    multi_node_oversubscribe: List[str]
 
 
 class SlurmNode(metaclass=ABCMeta):
